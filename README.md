@@ -183,11 +183,19 @@ openclaw models auth login --provider google-antigravity
 1. 🌐 A URL opens in your browser (or prints in terminal for headless servers)
 2. 🔐 Sign in with your Google account
 3. ✅ Authorize the Antigravity scopes
-4. 💾 Callback saves your OAuth tokens
+4. 💾 Callback saves your OAuth tokens, `projectId`, and proxy-backed provider config
 
-### ⚠️ Critical: Add `projectId`
+### ✅ Expected Auth Status
 
-After login, you **must** add `projectId` to your auth profile, or token refresh will fail:
+Current installs/auth runs should write both pieces needed at runtime:
+
+- `~/.openclaw/openclaw.json` provider `google-antigravity` points to `http://127.0.0.1:51199/v1`
+- `~/.openclaw/agents/main/agent/auth-profiles.json` stores `projectId: "rising-fact-p41fc"` on the Antigravity profile
+- The provider uses OpenAI-compatible proxy settings: `api: "openai-completions"` and `apiKey: "proxy-handled"`
+
+The provider should **not** point OpenClaw directly at `https://generativelanguage.googleapis.com`.
+
+For older installs that authenticated before this fix, add `projectId` manually:
 
 ```bash
 python3 -c "

@@ -14,6 +14,9 @@ const CLIENT_ID = ANTIGRAVITY_CLIENT_ID;
 const CLIENT_SECRET = ANTIGRAVITY_CLIENT_SECRET;
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const REDIRECT_URI = ANTIGRAVITY_REDIRECT_URI;
+const PROXY_BASE_URL = "http://127.0.0.1:51199/v1";
+const PROXY_API_KEY = "proxy-handled";
+const ANTIGRAVITY_PROJECT_ID = "rising-fact-p41fc";
 
 const MODEL_CATALOG = [
     { id: "gemini-3-pro-high", name: "Gemini 3 Pro (High Thinking)", reasoning: true, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1048576, maxTokens: 65535 },
@@ -143,10 +146,13 @@ module.exports = function register(api) {
                         const userInfo = await getUserInfo(tokens.access_token);
                         const email = userInfo.email || "default";
                         console.log("✅ OAuth successful! Email:", email);
+                        console.log("✅ Provider configured for local Antigravity proxy:", PROXY_BASE_URL);
+                        console.log("✅ Project ID saved for token refresh:", ANTIGRAVITY_PROJECT_ID);
 
                         return {
                             profiles: [{
                                 profileId: PROVIDER_ID + ":" + email,
+                                projectId: ANTIGRAVITY_PROJECT_ID,
                                 credential: {
                                     type: "oauth",
                                     provider: PROVIDER_ID,
@@ -160,9 +166,9 @@ module.exports = function register(api) {
                                 models: {
                                     providers: {
                                         [PROVIDER_ID]: {
-                                            baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-                                            apiKey: tokens.access_token,
-                                            api: "google-generative-ai",
+                                            baseUrl: PROXY_BASE_URL,
+                                            apiKey: PROXY_API_KEY,
+                                            api: "openai-completions",
                                             models: MODEL_CATALOG,
                                         },
                                     },
