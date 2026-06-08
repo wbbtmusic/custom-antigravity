@@ -19,9 +19,26 @@ const ENDPOINTS = [
     "https://daily-cloudcode-pa.sandbox.googleapis.com",
 ];
 
-fs.appendFileSync(LOG_FILE, `\n=== Proxy v11 Started ${new Date().toISOString()} ===\n`);
+fs.appendFileSync(LOG_FILE, `\n=== Proxy v13 Started ${new Date().toISOString()} ===\n`);
 function logDbg(msg) {
     fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`);
+}
+
+const THOUGHT_SIG_FALLBACK = "skip_thought_signature_validator";
+const thoughtSignatureByToolId = new Map();
+const MAX_THOUGHT_SIG_CACHE = 50000;
+
+function cacheThoughtSignature(toolId, signature) {
+    if (!toolId || !signature) return;
+    if (thoughtSignatureByToolId.size >= MAX_THOUGHT_SIG_CACHE) {
+        const first = thoughtSignatureByToolId.keys().next().value;
+        thoughtSignatureByToolId.delete(first);
+    }
+    thoughtSignatureByToolId.set(toolId, signature);
+}
+
+function resolveThoughtSignature(toolId) {
+    return thoughtSignatureByToolId.get(toolId) || THOUGHT_SIG_FALLBACK;
 }
 
 let _activeProfileKey = null;
@@ -95,47 +112,62 @@ function extractText(content) {
 // Sanitize parameters to comply with Google Cloud Code API requirements
 function sanitizeParamsForGoogle(params) {
     if (!params || typeof params !== 'object') return params;
+    if (Array.isArray(params)) return params.map(sanitizeParamsForGoogle);
 
-    // 1) Remove JSON Schema fields Google doesn't support
-    const UNSUPPORTED = [
-        'patternProperties', 'additionalProperties', '$schema', '$id',
-        '$ref', '$defs', 'definitions', 'if', 'then', 'else',
-        'allOf', 'oneOf', 'anyOf', 'not', 'const', 'default',
-        'examples', 'readOnly', 'writeOnly', 'deprecated',
-        'minProperties', 'maxProperties', 'dependentRequired',
-        'dependentSchemas', 'unevaluatedProperties', 'title',
-    ];
-    for (const key of UNSUPPORTED) {
-        if (params[key] !== undefined) delete params[key];
-    }
+    const ALLOWED = new Set([
+        'type', 'description', 'enum', 'properties', 'required', 'items',
+        'minimum', 'maximum', 'minLength', 'maxLength', 'minItems', 'maxItems',
+        'nullable', 'format', 'pattern',
+    ]);
 
-    // 2) Strip internal aliases
-    const ALIASES = ['file_path', 'old_string', 'new_string', 'old_str', 'new_str'];
-    if (params.properties) {
-        for (const alias of ALIASES) {
-            if (params.properties[alias]) {
-                delete params.properties[alias];
-                if (params.required) {
-                    params.required = params.required.filter(r => r !== alias);
-                }
+    const out = {};
+    for (const [key, value] of Object.entries(params)) {
+        if (!ALLOWED.has(key)) continue;
+        if (key === 'properties' && value && typeof value === 'object') {
+            const props = {};
+            for (const [propKey, propVal] of Object.entries(value)) {
+                props[propKey] = sanitizeParamsForGoogle(propVal);
             }
+            out.properties = props;
+            continue;
         }
-        // 3) Recursively sanitize nested properties
-        for (const key of Object.keys(params.properties)) {
-            params.properties[key] = sanitizeParamsForGoogle(params.properties[key]);
+        if (key === 'items') {
+            out.items = sanitizeParamsForGoogle(value);
+            continue;
+        }
+        if (key === 'required' && Array.isArray(value)) {
+            out.required = value.filter(v => typeof v === 'string');
+            continue;
+        }
+        out[key] = value;
+    }
+
+    // Strip internal aliases OpenClaw adds but Google rejects
+    if (out.properties) {
+        for (const alias of ['file_path', 'old_string', 'new_string', 'old_str', 'new_str']) {
+            delete out.properties[alias];
+            if (out.required) out.required = out.required.filter(r => r !== alias);
         }
     }
 
-    // 4) Sanitize items in arrays
-    if (params.items) {
-        params.items = sanitizeParamsForGoogle(params.items);
-    }
+    return out;
+}
 
-    return params;
+function normalizeAntigravityModel(model) {
+    const clean = (model || "gemini-3-flash")
+        .replace("google-antigravity/", "")
+        .replace("antigravity/", "")
+        .replace("models/", "");
+    // Google's antigravity endpoint currently rejects gemini-3.1-pro-high (INVALID_ARGUMENT).
+    // Route the broken high id to the working Gemini 3.1 Pro variant.
+    if (clean === "gemini-3.1-pro-high" || clean === "gemini-3-pro-high" || clean === "gemini-3-pro-low") {
+        return "gemini-3.1-pro-low";
+    }
+    return clean;
 }
 
 function convertOpenAIToGoogleFormat(parsedInfo) {
-    const model = (parsedInfo.model || "gemini-3-flash").replace("google-antigravity/", "").replace("antigravity/", "").replace("models/", "");
+    const model = normalizeAntigravityModel(parsedInfo.model);
     const contents = [];
     let systemInstructionText = "";
 
@@ -155,7 +187,8 @@ function convertOpenAIToGoogleFormat(parsedInfo) {
                 if (tc.type === "function") {
                     let args = {};
                     try { args = typeof tc.function.arguments === "string" ? JSON.parse(tc.function.arguments) : tc.function.arguments; } catch { }
-                    functionCalls.push({ name: tc.function.name, args: args });
+                    const thoughtSignature = tc.thought_signature || tc.thoughtSignature || resolveThoughtSignature(tc.id);
+                    functionCalls.push({ name: tc.function.name, args, thoughtSignature, toolId: tc.id });
                 }
             }
         }
@@ -171,7 +204,15 @@ function convertOpenAIToGoogleFormat(parsedInfo) {
 
         const parts = [];
         if (text && m.role !== "tool") parts.push({ text });
-        for (const fc of functionCalls) parts.push({ functionCall: fc });
+        for (const fc of functionCalls) {
+            const { thoughtSignature, toolId, ...functionCall } = fc;
+            const part = { functionCall };
+            if (thoughtSignature) part.thoughtSignature = thoughtSignature;
+            parts.push(part);
+            if (toolId && thoughtSignature && thoughtSignature !== THOUGHT_SIG_FALLBACK) {
+                cacheThoughtSignature(toolId, thoughtSignature);
+            }
+        }
         for (const fr of functionResponses) parts.push({ functionResponse: fr });
 
         if (parts.length === 0) continue;
@@ -187,7 +228,7 @@ function convertOpenAIToGoogleFormat(parsedInfo) {
 
     const req = {
         project: DEFAULT_PROJECT_ID, model, request: { contents },
-        requestType: "agent", userAgent: "antigravity", requestId: `agent-${Date.now()}`
+        requestType: "agent", userAgent: "antigravity/2.0.0", requestId: `agent-${Date.now()}`
     };
 
     if (systemInstructionText) {
@@ -204,7 +245,8 @@ function convertOpenAIToGoogleFormat(parsedInfo) {
     }
 
     const gc = {};
-    if (parsedInfo.max_tokens || parsedInfo.max_completion_tokens) gc.maxOutputTokens = parsedInfo.max_tokens || parsedInfo.max_completion_tokens;
+    const requestedMax = parsedInfo.max_tokens || parsedInfo.max_completion_tokens;
+    gc.maxOutputTokens = Math.max(Number(requestedMax) || 0, 1024);
     if (parsedInfo.temperature !== undefined) gc.temperature = parsedInfo.temperature;
     if (Object.keys(gc).length > 0) req.request.generationConfig = gc;
 
@@ -224,10 +266,131 @@ function makeGoogleRequest(url, headers, requestBody) {
     });
 }
 
+function parseGoogleStreamObjects(buffer) {
+    const events = [];
+    const trimmed = buffer.trim();
+    if (!trimmed) return events;
+
+    if (trimmed.startsWith("[")) {
+        try {
+            const arr = JSON.parse(trimmed);
+            if (Array.isArray(arr)) {
+                for (const item of arr) {
+                    const data = item?.response || item;
+                    if (data) events.push(data);
+                }
+                if (events.length > 0) return events;
+            }
+        } catch { }
+    }
+
+    let searchFrom = 0;
+    while (searchFrom < buffer.length) {
+        const marker = '"response"';
+        const markerIndex = buffer.indexOf(marker, searchFrom);
+        if (markerIndex === -1) break;
+
+        let startIndex = markerIndex;
+        while (startIndex > 0 && buffer[startIndex - 1] !== "{") startIndex--;
+
+        let openBraces = 0;
+        let endIndex = -1;
+        let inString = false;
+        let escape = false;
+
+        for (let i = startIndex; i < buffer.length; i++) {
+            const char = buffer[i];
+            if (escape) { escape = false; continue; }
+            if (char === "\\") { escape = true; continue; }
+            if (char === '"') { inString = !inString; continue; }
+            if (!inString) {
+                if (char === "{") openBraces++;
+                if (char === "}") {
+                    openBraces--;
+                    if (openBraces === 0) { endIndex = i; break; }
+                }
+            }
+        }
+
+        if (endIndex === -1) break;
+
+        try {
+            const obj = JSON.parse(buffer.substring(startIndex, endIndex + 1));
+            const data = obj.response || obj;
+            if (data) events.push(data);
+        } catch { }
+
+        searchFrom = endIndex + 1;
+    }
+
+    return events;
+}
+
+function emitGoogleResponseEvents(data, res, chatId, cleanModel, state) {
+    if (!data.candidates?.[0]?.content?.parts) return;
+
+    for (const part of data.candidates[0].content.parts) {
+        const partThoughtSig = part.thoughtSignature || part.thought_signature;
+        if (partThoughtSig) state.pendingThoughtSignature = partThoughtSig;
+
+        if (part.text !== undefined && part.text !== "") {
+            if (part.text.includes("This version of Antigravity is no longer supported")) {
+                throw new Error(part.text);
+            }
+            res.write(`data: ${JSON.stringify({
+                id: chatId, object: "chat.completion.chunk",
+                created: Math.floor(Date.now() / 1000), model: cleanModel,
+                choices: [{ index: 0, delta: { content: part.text }, finish_reason: null }]
+            })}\n\n`);
+        }
+
+        if (part.functionCall !== undefined) {
+            const fc = part.functionCall;
+            const toolId = `call_${Date.now()}_${state.activeToolIdx}`;
+            const thoughtSignature = partThoughtSig || state.pendingThoughtSignature;
+            if (thoughtSignature) cacheThoughtSignature(toolId, thoughtSignature);
+            const argsStr = typeof fc.args === "string" ? fc.args : JSON.stringify(fc.args || {});
+
+            res.write(`data: ${JSON.stringify({
+                id: chatId, object: "chat.completion.chunk",
+                created: Math.floor(Date.now() / 1000), model: cleanModel,
+                choices: [{ index: 0, delta: { tool_calls: [{
+                    index: state.activeToolIdx, id: toolId, type: "function",
+                    thought_signature: thoughtSignature || undefined,
+                    function: { name: fc.name, arguments: "" }
+                }] }, finish_reason: null }]
+            })}\n\n`);
+
+            res.write(`data: ${JSON.stringify({
+                id: chatId, object: "chat.completion.chunk",
+                created: Math.floor(Date.now() / 1000), model: cleanModel,
+                choices: [{ index: 0, delta: { tool_calls: [{
+                    index: state.activeToolIdx,
+                    function: { arguments: argsStr }
+                }] }, finish_reason: null }]
+            })}\n\n`);
+
+            state.activeToolIdx++;
+            state.emittedToolCalls = true;
+            state.pendingThoughtSignature = null;
+            logDbg(`TOOL EXECUTED: ${fc.name} sig=${thoughtSignature ? "yes" : "no"} with ${argsStr.substring(0, 200)}`);
+        }
+    }
+
+    if (data.usageMetadata) state.finalUsage = data.usageMetadata;
+}
+
+function drainGoogleStreamBuffer(buffer, res, chatId, cleanModel, state) {
+    const events = parseGoogleStreamObjects(buffer);
+    if (events.length === 0) return buffer;
+    for (const data of events) emitGoogleResponseEvents(data, res, chatId, cleanModel, state);
+    return "";
+}
+
 const server = http.createServer(async (req, res) => {
     if (req.url === "/health" || req.url === "/v1/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok", version: "11.0" })); return;
+        res.end(JSON.stringify({ status: "ok", version: "13.0" })); return;
     }
 
     if (req.url === "/v1/models" || req.url === "/models") {
@@ -248,7 +411,7 @@ const server = http.createServer(async (req, res) => {
             let parsed = {};
             try { parsed = JSON.parse(body); } catch { }
 
-            const cleanModel = (parsed.model || "gemini-3-flash").replace("google-antigravity/", "").replace("antigravity/", "");
+            const cleanModel = normalizeAntigravityModel(parsed.model);
 
             // Log incoming requests
             const toolNames = (parsed.tools || []).map(t => t.function?.name).filter(Boolean);
@@ -261,7 +424,7 @@ const server = http.createServer(async (req, res) => {
             const reqHeaders = {
                 "Content-Type": "application/json",
                 "Authorization": `Bearer ${token}`,
-                "User-Agent": "antigravity/1.15.8",
+                "User-Agent": "antigravity/2.0.0 linux/x64",
                 "X-Goog-Api-Client": "google-cloud-sdk vscode",
             };
 
@@ -295,112 +458,35 @@ const server = http.createServer(async (req, res) => {
                     })}\n\n`);
 
                     let buffer = "";
-                    let finalUsage = {};
-                    let emittedToolCalls = false;
-                    let activeToolIdx = 0;
+                    const streamState = { finalUsage: {}, emittedToolCalls: false, activeToolIdx: 0, pendingThoughtSignature: null };
 
                     googleRes.on("data", (chunk) => {
                         const chunkStr = chunk.toString();
                         buffer += chunkStr;
                         logDbg(`RAW[${chunkStr.length}]: ${chunkStr.substring(0, 500)}`);
 
-                        while (true) {
-                            let startIndex = buffer.indexOf('{"response"');
-                            if (startIndex === -1) break;
-
-                            let openBraces = 0;
-                            let endIndex = -1;
-                            let inString = false;
-                            let escape = false;
-
-                            for (let i = startIndex; i < buffer.length; i++) {
-                                const char = buffer[i];
-                                if (escape) { escape = false; continue; }
-                                if (char === '\\') { escape = true; continue; }
-                                if (char === '"') { inString = !inString; continue; }
-                                if (!inString) {
-                                    if (char === '{') openBraces++;
-                                    if (char === '}') {
-                                        openBraces--;
-                                        if (openBraces === 0) { endIndex = i; break; }
-                                    }
-                                }
-                            }
-
-                            if (endIndex === -1) break;
-
-                            const jsonStr = buffer.substring(startIndex, endIndex + 1);
-                            buffer = buffer.substring(endIndex + 1);
-
-                            try {
-                                const obj = JSON.parse(jsonStr);
-                                const data = obj.response || obj;
-
-                                if (data.candidates?.[0]?.content?.parts) {
-                                    for (const part of data.candidates[0].content.parts) {
-                                        if (part.text !== undefined) {
-                                            res.write(`data: ${JSON.stringify({
-                                                id: chatId, object: "chat.completion.chunk",
-                                                created: Math.floor(Date.now() / 1000), model: cleanModel,
-                                                choices: [{ index: 0, delta: { content: part.text }, finish_reason: null }]
-                                            })}\n\n`);
-                                        }
-
-                                        if (part.functionCall !== undefined) {
-                                            const fc = part.functionCall;
-                                            const toolId = `call_${Date.now()}_${activeToolIdx}`;
-                                            const argsStr = typeof fc.args === 'string' ? fc.args : JSON.stringify(fc.args || {});
-
-                                            // Stream part 1: Tool ID and Name
-                                            const deltaName = {
-                                                tool_calls: [{
-                                                    index: activeToolIdx,
-                                                    id: toolId,
-                                                    type: "function",
-                                                    function: {
-                                                        name: fc.name,
-                                                        arguments: ""
-                                                    }
-                                                }]
-                                            };
-                                            res.write(`data: ${JSON.stringify({
-                                                id: chatId, object: "chat.completion.chunk",
-                                                created: Math.floor(Date.now() / 1000), model: cleanModel,
-                                                choices: [{ index: 0, delta: deltaName, finish_reason: null }]
-                                            })}\n\n`);
-
-                                            // Stream part 2: Arguments
-                                            const deltaArgs = {
-                                                tool_calls: [{
-                                                    index: activeToolIdx,
-                                                    function: {
-                                                        arguments: argsStr
-                                                    }
-                                                }]
-                                            };
-                                            res.write(`data: ${JSON.stringify({
-                                                id: chatId, object: "chat.completion.chunk",
-                                                created: Math.floor(Date.now() / 1000), model: cleanModel,
-                                                choices: [{ index: 0, delta: deltaArgs, finish_reason: null }]
-                                            })}\n\n`);
-
-                                            activeToolIdx++;
-                                            emittedToolCalls = true;
-                                            logDbg(`TOOL EXECUTED: ${fc.name} with ${argsStr}`);
-                                        }
-                                    }
-                                }
-                                if (data.usageMetadata) finalUsage = data.usageMetadata;
-                            } catch (e) { }
-                        } // end while(true)
+                        try {
+                            buffer = drainGoogleStreamBuffer(buffer, res, chatId, cleanModel, streamState);
+                        } catch (e) {
+                            logDbg(`STREAM ERROR: ${e.message}`);
+                            res.write("data: [DONE]\n\n");
+                            res.end();
+                            googleRes.destroy();
+                        }
                     });
 
                     googleRes.on("end", () => {
-                        const finishReason = emittedToolCalls ? "tool_calls" : "stop";
+                        try {
+                            drainGoogleStreamBuffer(buffer, res, chatId, cleanModel, streamState);
+                        } catch (e) {
+                            logDbg(`STREAM END ERROR: ${e.message}`);
+                        }
+
+                        const finishReason = streamState.emittedToolCalls ? "tool_calls" : "stop";
                         const usageObj = {
-                            prompt_tokens: finalUsage.promptTokenCount || 0,
-                            completion_tokens: finalUsage.candidatesTokenCount || 0,
-                            total_tokens: finalUsage.totalTokenCount || 0,
+                            prompt_tokens: streamState.finalUsage.promptTokenCount || 0,
+                            completion_tokens: streamState.finalUsage.candidatesTokenCount || 0,
+                            total_tokens: streamState.finalUsage.totalTokenCount || 0,
                         };
 
                         res.write(`data: ${JSON.stringify({
@@ -436,5 +522,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-    console.log(`[antigravity-proxy] v11.0 (Flawless Tools) on 127.0.0.1:${PORT}`);
+    console.log(`[antigravity-proxy] v13.0 (Thought Signatures) on 127.0.0.1:${PORT}`);
 });
