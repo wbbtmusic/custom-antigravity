@@ -24,6 +24,9 @@ function logDbg(msg) {
     fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`);
 }
 
+const thoughtSignatureCache = new Map();
+let globalLastThoughtSignature = null;
+
 let _activeProfileKey = null;
 
 function readToken() {
@@ -104,6 +107,7 @@ function sanitizeParamsForGoogle(params) {
         'examples', 'readOnly', 'writeOnly', 'deprecated',
         'minProperties', 'maxProperties', 'dependentRequired',
         'dependentSchemas', 'unevaluatedProperties', 'title',
+        'exclusiveMinimum', 'exclusiveMaximum',
     ];
     for (const key of UNSUPPORTED) {
         if (params[key] !== undefined) delete params[key];
@@ -149,13 +153,25 @@ function convertOpenAIToGoogleFormat(parsedInfo) {
 
         let role = m.role === "assistant" ? "model" : "user";
 
-        const functionCalls = [];
+        const parts = [];
+        if (text && m.role !== "tool") parts.push({ text });
+
         if (m.tool_calls) {
             for (const tc of m.tool_calls) {
                 if (tc.type === "function") {
                     let args = {};
                     try { args = typeof tc.function.arguments === "string" ? JSON.parse(tc.function.arguments) : tc.function.arguments; } catch { }
-                    functionCalls.push({ name: tc.function.name, args: args });
+
+                    const argsStr = typeof args === 'string' ? args : JSON.stringify(args || {});
+                    const cacheKey = `${tc.function.name}:${argsStr}`;
+                    const cachedTS = thoughtSignatureCache.get(cacheKey) || globalLastThoughtSignature;
+
+                    const part = { functionCall: { name: tc.function.name, args: args } };
+                    if (cachedTS) {
+                        part.thoughtSignature = cachedTS;
+                        logDbg(`USING CACHED THOUGHT SIGNATURE for ${cacheKey}`);
+                    }
+                    parts.push(part);
                 }
             }
         }
@@ -168,10 +184,6 @@ function convertOpenAIToGoogleFormat(parsedInfo) {
                 response: { name: m.name || "unknown", content: { text: text } }
             });
         }
-
-        const parts = [];
-        if (text && m.role !== "tool") parts.push({ text });
-        for (const fc of functionCalls) parts.push({ functionCall: fc });
         for (const fr of functionResponses) parts.push({ functionResponse: fr });
 
         if (parts.length === 0) continue;
@@ -305,8 +317,9 @@ const server = http.createServer(async (req, res) => {
                         logDbg(`RAW[${chunkStr.length}]: ${chunkStr.substring(0, 500)}`);
 
                         while (true) {
-                            let startIndex = buffer.indexOf('{"response"');
-                            if (startIndex === -1) break;
+                            const match = buffer.match(/\{\s*"response"/);
+                            if (!match) break;
+                            let startIndex = match.index;
 
                             let openBraces = 0;
                             let endIndex = -1;
@@ -338,6 +351,11 @@ const server = http.createServer(async (req, res) => {
 
                                 if (data.candidates?.[0]?.content?.parts) {
                                     for (const part of data.candidates[0].content.parts) {
+                                        if (part.thoughtSignature) {
+                                            globalLastThoughtSignature = part.thoughtSignature;
+                                            logDbg(`CAPTURED THOUGHT SIGNATURE: ${part.thoughtSignature.substring(0, 30)}...`);
+                                        }
+
                                         if (part.text !== undefined) {
                                             res.write(`data: ${JSON.stringify({
                                                 id: chatId, object: "chat.completion.chunk",
@@ -350,6 +368,13 @@ const server = http.createServer(async (req, res) => {
                                             const fc = part.functionCall;
                                             const toolId = `call_${Date.now()}_${activeToolIdx}`;
                                             const argsStr = typeof fc.args === 'string' ? fc.args : JSON.stringify(fc.args || {});
+
+                                            const ts = part.thoughtSignature || globalLastThoughtSignature;
+                                            if (ts) {
+                                                const cacheKey = `${fc.name}:${argsStr}`;
+                                                thoughtSignatureCache.set(cacheKey, ts);
+                                                logDbg(`CACHED THOUGHT SIGNATURE for ${cacheKey}`);
+                                            }
 
                                             // Stream part 1: Tool ID and Name
                                             const deltaName = {

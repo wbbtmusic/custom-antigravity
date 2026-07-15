@@ -160,9 +160,9 @@ module.exports = function register(api) {
                                 models: {
                                     providers: {
                                         [PROVIDER_ID]: {
-                                            baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-                                            apiKey: tokens.access_token,
-                                            api: "google-generative-ai",
+                                            baseUrl: "http://127.0.0.1:51199/v1",
+                                            apiKey: "proxy-handled",
+                                            api: "openai-completions",
                                             models: MODEL_CATALOG,
                                         },
                                     },
